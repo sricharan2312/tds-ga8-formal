@@ -1,11 +1,26 @@
-import json
-import numpy as np
-from scipy.optimize import LinearConstraint, milp, Bounds
+"""Formal constraint & optimization model for Meridian Logistics (instance FG-F6E8F9F716).
 
-# Instance: FG-F6E8F9F716
-JOBS = [f"J{i}" for i in range(1, 19)]
-MACHINES = [f"M{i}" for i in range(1, 7)]
-TIERS = {m: i + 1 for i, m in enumerate(MACHINES)}
+Reconciles the brief against the stale snapshot:
+- Section A: Line capacity <= 4 jobs per packing line
+- Section B + G: Clearances (Section F waived by Section G, so J5 IS cleared for M3)
+- Section C: Separations / conflicts (paired jobs cannot share a line)
+- Section D: Tier precedence (tier(a) < tier(b))
+- Section E: Guidance only (NOT encoded as a hard rule)
+- Section E2: Exact staffing hard rule (line M1 runs EXACTLY 3 jobs)
+"""
+import json
+from z3 import And, Int, Not, Optimize, Or, Sum, sat
+
+INSTANCE = "FG-F6E8F9F716"
+JOBS = [
+    "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", "J9",
+    "J10", "J11", "J12", "J13", "J14", "J15", "J16", "J17", "J18",
+]
+MACHINES = ["M1", "M2", "M3", "M4", "M5", "M6"]
+TIERS = {"M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5, "M6": 6}
+CAPACITY = 4
+EXACT_M1_COUNT = 3
+OBJECTIVE_TARGET = 32
 
 COST = {
     "J1":  {"M1": 1,  "M2": 13, "M3": 8,  "M4": 7,  "M5": 8,  "M6": 8},
@@ -28,7 +43,7 @@ COST = {
     "J18": {"M1": 8,  "M2": 13, "M3": 8,  "M4": 1,  "M5": 9,  "M6": 8},
 }
 
-# Reconciled Section B + Section G (J5 includes M3)
+# Reconciled Section B + Section G (waiver restores M3 for J5)
 CLEARANCES = {
     "J1":  ["M1", "M6"],
     "J2":  ["M3", "M6"],
@@ -50,66 +65,67 @@ CLEARANCES = {
     "J18": ["M1", "M3", "M4", "M5"],
 }
 
+# Section C: Separations / conflicts
 SEPARATIONS = [("J17", "J18"), ("J12", "J7"), ("J12", "J18"), ("J18", "J2"), ("J1", "J7")]
+
+# Section D: Tier precedence (tier(a) < tier(b))
 PRECEDENCES = [("J5", "J15"), ("J18", "J12"), ("J3", "J16"), ("J6", "J18")]
 
-n_j, n_m = len(JOBS), len(MACHINES)
-idx = {(j, m): ji * n_m + mi for ji, j in enumerate(JOBS) for mi, m in enumerate(MACHINES)}
-c = np.array([COST[j][m] for j in JOBS for m in MACHINES], dtype=float)
 
-lb = np.zeros(n_j * n_m)
-ub = np.array([1.0 if m in CLEARANCES[j] else 0.0 for j in JOBS for m in MACHINES])
-
-rows = []
-lhs = []
-rhs = []
-
-# Each job assigned to exactly 1 machine
-for j in JOBS:
-    r = np.zeros(n_j * n_m)
-    for m in MACHINES:
-        r[idx[(j, m)]] = 1.0
-    rows.append(r); lhs.append(1.0); rhs.append(1.0)
-
-# Machine capacity <= 4, and M1 == 3 (Section E2)
-for m in MACHINES:
-    r = np.zeros(n_j * n_m)
+def solve():
+    opt = Optimize()
+    # Binary decision variables x[j, m] in {0, 1}
+    x = {(j, m): Int(f"x_{j}_{m}") for j in JOBS for m in MACHINES}
     for j in JOBS:
-        r[idx[(j, m)]] = 1.0
-    rows.append(r)
-    if m == "M1":
-        lhs.append(3.0); rhs.append(3.0)
-    else:
-        lhs.append(0.0); rhs.append(4.0)
+        for m in MACHINES:
+            opt.add(x[(j, m)] >= 0, x[(j, m)] <= 1)
 
-# Separations
-for j1, j2 in SEPARATIONS:
-    for m in MACHINES:
-        r = np.zeros(n_j * n_m)
-        r[idx[(j1, m)]] = 1.0
-        r[idx[(j2, m)]] = 1.0
-        rows.append(r); lhs.append(0.0); rhs.append(1.0)
+    # Every job is assigned to exactly one line
+    for j in JOBS:
+        opt.add(Sum([x[(j, m)] for m in MACHINES]) == 1)
 
-# Precedences: tier(a) < tier(b) => sum(t * x_a,m) - sum(t * x_b,m) <= -1
-for a, b in PRECEDENCES:
-    r = np.zeros(n_j * n_m)
-    for m in MACHINES:
-        r[idx[(a, m)]] = float(TIERS[m])
-        r[idx[(b, m)]] = -float(TIERS[m])
-    rows.append(r); lhs.append(-np.inf); rhs.append(-1.0)
+    # Section B + G: Clearances / eligibility
+    for j in JOBS:
+        for m in MACHINES:
+            if m not in CLEARANCES[j]:
+                opt.add(x[(j, m)] == 0)
 
-res = milp(
-    c=c,
-    integrality=np.ones(n_j * n_m),
-    bounds=Bounds(lb, ub),
-    constraints=LinearConstraint(np.array(rows), lhs, rhs),
-)
-assert res.success, res.message
-assignment = {}
-for j in JOBS:
+    # Section A: Line capacity <= 4; Section E2: M1 == 3 exactly
     for m in MACHINES:
-        if res.x[idx[(j, m)]] > 0.5:
-            assignment[j] = m
-obj = int(round(res.fun))
-print("Q4 Objective:", obj)
-print("Q4 Assignment:", json.dumps(assignment))
+        load = Sum([x[(j, m)] for j in JOBS])
+        opt.add(load <= CAPACITY)
+        if m == "M1":
+            opt.add(load == EXACT_M1_COUNT)
+
+    # Section C: Separations / conflicts
+    for j1, j2 in SEPARATIONS:
+        for m in MACHINES:
+            opt.add(x[(j1, m)] + x[(j2, m)] <= 1)
+
+    # Section D: Tier precedence
+    for a, b in PRECEDENCES:
+        tier_a = Sum([TIERS[m] * x[(a, m)] for m in MACHINES])
+        tier_b = Sum([TIERS[m] * x[(b, m)] for m in MACHINES])
+        opt.add(tier_a < tier_b)
+
+    # Objective: minimize total running cost
+    total_cost = Sum([COST[j][m] * x[(j, m)] for j in JOBS for m in MACHINES])
+    opt.minimize(total_cost)
+
+    assert opt.check() == sat, "Model is unsatisfiable"
+    model = opt.model()
+    assignment = {}
+    for j in JOBS:
+        for m in MACHINES:
+            if model.evaluate(x[(j, m)]).as_long() == 1:
+                assignment[j] = m
+    obj = model.evaluate(total_cost).as_long()
+    assert obj <= OBJECTIVE_TARGET, f"Objective {obj} exceeds target {OBJECTIVE_TARGET}"
+    print(f"Instance: {INSTANCE}")
+    print("Objective:", obj)
+    print("Assignment:", json.dumps(assignment))
+    return assignment, obj
+
+
+if __name__ == "__main__":
+    solve()
